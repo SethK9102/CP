@@ -12,6 +12,9 @@ $script:Auth = @()
 $script:Admins = @()
 $script:ReadmeLines = $null
 $script:ReadmeSkipped = $false
+$script:RegSet = [ordered]@{}
+$DomainGpo = '{31B2F340-016D-11D2-945F-00C04FB984F9}'
+$DcGpo = '{6AC1786C-016F-11D2-945F-00C04FB984F9}'
 $AppCmd = "$env:windir\System32\inetsrv\appcmd.exe"
 
 $IsDC = (Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4
@@ -19,7 +22,8 @@ if ($IsDC) { Import-Module ActiveDirectory -ErrorAction SilentlyContinue }
 
 if ($IsDC) {
   $AdminGroups = @('Administrators', 'Domain Admins', 'Enterprise Admins', 'Schema Admins')
-  $PrivGroups  = @('Account Operators', 'Backup Operators', 'Server Operators', 'Print Operators', 'DnsAdmins', 'Group Policy Creator Owners')
+  $PrivGroups  = @('Account Operators', 'Backup Operators', 'Server Operators', 'Print Operators', 'DnsAdmins', 'Group Policy Creator Owners',
+                   'Replicator', 'Remote Management Users', 'Hyper-V Administrators', 'Cryptographic Operators', 'Key Admins', 'Enterprise Key Admins')
 } else {
   $AdminGroups = @('Administrators')
   $PrivGroups  = @('Backup Operators', 'Power Users', 'Hyper-V Administrators', 'Remote Management Users', 'Network Configuration Operators', 'Cryptographic Operators')
@@ -56,6 +60,9 @@ function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') 
     if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
     New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
     Log "$Path\$Name = $Value"
+    if ($Path -like 'HKLM:\*') {
+      $script:RegSet[($Path -replace '^HKLM:', 'MACHINE') + "\$Name"] = if ($Type -eq 'String') { "1,`"$Value`"" } else { "4,$Value" }
+    }
   } catch { Warn "Could not set $Path\$Name - $($_.Exception.Message)" }
 }
 
@@ -231,6 +238,12 @@ function Get-GroupUsers([string]$g) {
     }
   }
 }
+function Get-NestedGroups([string]$g) {
+  try {
+    if ($IsDC) { Get-ADGroupMember -Identity $g -ErrorAction Stop | Where-Object { $_.objectClass -eq 'group' } | ForEach-Object { $_.SamAccountName } }
+    else { Get-LocalGroupMember -Group $g -ErrorAction Stop | Where-Object { $_.ObjectClass -eq 'Group' } | ForEach-Object { $_.Name } }
+  } catch {}
+}
 function Remove-FromGroup($u, $g) {
   if ($IsDC) { Remove-ADGroupMember -Identity $g -Members $u -Confirm:$false } else { Remove-LocalGroupMember -Group $g -Member $u }
 }
@@ -353,7 +366,7 @@ function Step-Users {
     }
   }
 
-  $pw = Read-Host 'New password for all authorized users except you (blank = skip)' -AsSecureString
+  $pw = Read-Host 'New password for all authorized users except you (14+ characters with upper, lower, digit and symbol; blank = skip)' -AsSecureString
   $setPw = $pw.Length -gt 0
 
   foreach ($u in $script:Auth) {
@@ -366,8 +379,20 @@ function Step-Users {
 
   foreach ($g in $AdminGroups) {
     foreach ($u in @(Get-GroupUsers $g)) {
-      if ((InList $u $script:Admins) -or $u -ieq $builtinName) { continue }
+      if ($u -ieq $builtinName) { continue }
+      if ((InList $u $script:Admins) -and $g -in 'Enterprise Admins', 'Schema Admins') {
+        if (Ask "README admin '$u' is in $g, which is for forest-wide changes. Domain Admins is enough unless the README says otherwise. Remove from ${g}?") {
+          if (-not (InList $u (@(Get-GroupUsers 'Domain Admins') + @(Get-GroupUsers 'Administrators')))) { Try-Do "added $u to Domain Admins" { Add-ToGroup $u 'Domain Admins' } }
+          Try-Do "removed $u from $g" { Remove-FromGroup $u $g }
+        }
+        continue
+      }
+      if (InList $u $script:Admins) { continue }
       if (Ask "'$u' is in $g but is not a README admin. Remove from ${g}?") { Try-Do "removed $u from $g" { Remove-FromGroup $u $g } }
+    }
+    foreach ($n in @(Get-NestedGroups $g)) {
+      if (($n -split '\\')[-1] -in 'Domain Admins', 'Enterprise Admins') { continue }
+      if (Ask "Group '$n' is inside $g, so all its members are administrators. Remove it?") { Try-Do "removed group $n from $g" { Remove-FromGroup $n $g } }
     }
   }
   $mainAdmin = if ($IsDC) { 'Domain Admins' } else { 'Administrators' }
@@ -427,6 +452,22 @@ function Step-Users {
       }
     }
   }
+  if ($IsDC) {
+    foreach ($o in @(Get-ADUser -Filter 'DoesNotRequirePreAuth -eq $true')) {
+      if (Ask "'$($o.SamAccountName)' has Kerberos pre-authentication off (its password can be cracked offline). Turn it on?") {
+        Try-Do "Kerberos pre-auth on: $($o.SamAccountName)" { Set-ADAccountControl -Identity $o -DoesNotRequirePreAuth $false }
+      }
+    }
+    foreach ($o in @(Get-ADUser -Filter 'ServicePrincipalName -like "*"' -Properties ServicePrincipalName | Where-Object { $_.SamAccountName -ne 'krbtgt' })) {
+      Write-Host "'$($o.SamAccountName)' has service principal names: $($o.ServicePrincipalName -join ', ')"
+      if (Ask '  Any domain user can request a ticket for it and crack the password. Clear them? (no if a service the README needs runs as this account)') {
+        Try-Do "cleared SPNs of $($o.SamAccountName)" { Set-ADUser -Identity $o -Clear servicePrincipalName }
+      }
+    }
+    Hdr 'Accounts with a logon script or SID history (check these)'
+    Show (Get-ADUser -Filter * -Properties ScriptPath, SIDHistory | Where-Object { $_.ScriptPath -or $_.SIDHistory.Count } |
+      Select-Object SamAccountName, ScriptPath, @{ n = 'SIDHistory'; e = { $_.SIDHistory -join ',' } })
+  }
   $chg = Read-Host 'Accounts that must change password at next logon (space-separated, blank = none)'
   foreach ($u in ($chg -split '\s+' | Where-Object { $_ })) {
     if ($IsDC) { Try-Do "must change password: $u" { Set-ADUser -Identity $u -ChangePasswordAtLogon $true } }
@@ -444,51 +485,104 @@ function Step-Users {
 }
 
 $PolicyValues = [ordered]@{
-  MinimumPasswordLength = 12; PasswordComplexity = 1; PasswordHistorySize = 24; MinimumPasswordAge = 1
+  MinimumPasswordLength = 14; PasswordComplexity = 1; PasswordHistorySize = 24; MinimumPasswordAge = 1
   MaximumPasswordAge = 90; ClearTextPassword = 0; LockoutBadCount = 5; ResetLockoutCount = 15; LockoutDuration = 15
+  LSAAnonymousNameLookup = 0; ForceLogoffWhenHourExpire = 1
+}
+$KerberosValues = [ordered]@{ MaxTicketAge = 10; MaxRenewAge = 7; MaxServiceAge = 600; MaxClockSkew = 5; TicketValidateClient = 1 }
+$AdPolicy = @{
+  MinPasswordLength = 14; ComplexityEnabled = $true; PasswordHistoryCount = 24; MinPasswordAge = '1.00:00:00'; MaxPasswordAge = '90.00:00:00'
+  LockoutThreshold = 5; LockoutDuration = '00:15:00'; LockoutObservationWindow = '00:15:00'; ReversibleEncryptionEnabled = $false
 }
 
 function Set-InfValues([string]$path, $vals, [string]$section = 'System Access') {
   $lines = [System.Collections.Generic.List[string]]@(Get-Content -LiteralPath $path)
+  $eq = if ($section -eq 'Registry Values') { '=' } else { ' = ' }
   foreach ($k in $vals.Keys) {
     $i = -1
-    for ($j = 0; $j -lt $lines.Count; $j++) { if ($lines[$j] -match "^\s*$k\s*=") { $i = $j; break } }
-    if ($i -ge 0) { $lines[$i] = "$k = $($vals[$k])" }
+    for ($j = 0; $j -lt $lines.Count; $j++) { if ($lines[$j] -match "^\s*$([regex]::Escape($k))\s*=") { $i = $j; break } }
+    if ($i -ge 0) { $lines[$i] = "$k$eq$($vals[$k])" }
     else {
       $s = $lines.IndexOf("[$section]")
       if ($s -lt 0) { $lines.Add("[$section]"); $s = $lines.Count - 1 }
-      $lines.Insert($s + 1, "$k = $($vals[$k])")
+      $lines.Insert($s + 1, "$k$eq$($vals[$k])")
     }
   }
   Set-Content -LiteralPath $path -Value $lines -Encoding Unicode
 }
 
+function Get-PoliciesDir { $d = (Get-ADDomain).DNSRoot; "\\$d\SYSVOL\$d\Policies" }
+
+function Get-GpoInfs {
+  foreach ($d in @(Get-ChildItem -LiteralPath (Get-PoliciesDir) -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '{*}' })) {
+    $inf = Join-Path $d.FullName 'MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf'
+    if (-not (Test-Path -LiteralPath $inf)) { continue }
+    $dn = "CN=$($d.Name),CN=Policies,CN=System,$((Get-ADDomain).DistinguishedName)"
+    $o = Get-ADObject $dn -Properties displayName, versionNumber -ErrorAction SilentlyContinue
+    [pscustomobject]@{ Guid = $d.Name; Name = $o.displayName; DN = $dn; Version = [int]$o.versionNumber; Inf = $inf; Ini = (Join-Path $d.FullName 'GPT.INI') }
+  }
+}
+
+function Sync-GpoInfs([string]$section, $vals, [string]$always = '') {
+  if (-not $IsDC -or -not $vals.Count) { return }
+  $changed = $false
+  foreach ($g in @(Get-GpoInfs)) {
+    $text = @(Get-Content -LiteralPath $g.Inf)
+    $diff = [ordered]@{}; $show = @()
+    foreach ($k in $vals.Keys) {
+      $cur = $null
+      foreach ($l in $text) { if ($l -match "^\s*$([regex]::Escape($k))\s*=\s*(.*?)\s*$") { $cur = $Matches[1]; break } }
+      if ($null -eq $cur -and $g.Guid -ine $always) { continue }
+      if ($null -ne $cur -and $cur -ieq "$($vals[$k])") { continue }
+      $diff[$k] = $vals[$k]
+      $show += "  ${k}: $(if ($null -eq $cur) { 'not set' } else { $cur }) -> $($vals[$k])"
+    }
+    if (-not $diff.Count) { continue }
+    Write-Host "Group Policy '$($g.Name)' $($g.Guid) has other values, and they win at the next policy refresh:" -ForegroundColor White
+    $show | ForEach-Object { Write-Host $_ }
+    if (-not (Ask 'Write the new values into this GPO?')) { continue }
+    Copy-Item -LiteralPath $g.Inf -Destination (Join-Path $Bak "GptTmpl-$($g.Guid)-$(Get-Date -Format HHmmssfff).inf")
+    Try-Do "GPO '$($g.Name)' [$section]: $($diff.Keys -join ', ')" {
+      Set-InfValues $g.Inf $diff $section
+      $ver = $g.Version + 1
+      Set-ADObject $g.DN -Replace @{ versionNumber = $ver }
+      (Get-Content -LiteralPath $g.Ini) -replace '^Version=\d+', "Version=$ver" | Set-Content -LiteralPath $g.Ini -Encoding ASCII
+    }
+    $changed = $true
+  }
+  if ($changed) { gpupdate /target:computer /force | Out-Null }
+}
+
+function Review-GpoReg([string[]]$keys, [string]$badName, $badValue) {
+  if (-not $IsDC -or -not (Get-Command Get-GPRegistryValue -ErrorAction SilentlyContinue)) { return }
+  foreach ($g in @(Get-GPO -All -ErrorAction SilentlyContinue)) {
+    foreach ($k in $keys) {
+      foreach ($v in @(Get-GPRegistryValue -Guid $g.Id -Key $k -ErrorAction SilentlyContinue | Where-Object { $_.ValueName -match $badName -and $_.Value -eq $badValue })) {
+        if (Ask "Group Policy '$($g.DisplayName)' sets $k\$($v.ValueName) = $($v.Value), which turns protection off. Remove that?") {
+          Try-Do "GPO '$($g.DisplayName)': removed $k\$($v.ValueName)" { Remove-GPRegistryValue -Guid $g.Id -Key $k -ValueName $v.ValueName -ErrorAction Stop }
+        }
+      }
+    }
+  }
+}
+
 function Step-Policy {
   Hdr 'Password + lockout policy'
   if ($IsDC) {
-    Try-Do 'domain password policy: min 12, complexity, history 24, age 1-90 days, lockout 5 tries / 15 min' {
-      Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain).DistinguishedName -MinPasswordLength 12 -ComplexityEnabled $true `
-        -PasswordHistoryCount 24 -MinPasswordAge '1.00:00:00' -MaxPasswordAge '90.00:00:00' -LockoutThreshold 5 `
-        -LockoutDuration '00:15:00' -LockoutObservationWindow '00:15:00' -ReversibleEncryptionEnabled $false
+    Try-Do 'domain password policy: min 14, complexity, history 24, age 1-90 days, lockout 5 tries / 15 min' {
+      Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain).DistinguishedName @AdPolicy
     }
     Get-ADDefaultDomainPasswordPolicy | Out-String | Write-Host
-    $dom = (Get-ADDomain).DNSRoot
-    $gpo = "\\$dom\SYSVOL\$dom\Policies\{31B2F340-016D-11D2-945F-00C04FB984F9}"
-    $tmpl = "$gpo\MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
-    if (Test-Path $tmpl) {
-      Write-Host 'Default Domain Policy GPO currently says:'
-      Get-Content $tmpl | Where-Object { $_ -match 'Password|Lockout' } | ForEach-Object { Write-Host "  $_" }
-      if (Ask 'Write the same values into the Default Domain Policy GPO (so gpupdate keeps them)?') {
-        Copy-Item $tmpl "$Bak\GptTmpl.inf"
-        Set-InfValues $tmpl $PolicyValues
-        $dn = "CN={31B2F340-016D-11D2-945F-00C04FB984F9},CN=Policies,CN=System,$((Get-ADDomain).DistinguishedName)"
-        $ver = [int](Get-ADObject $dn -Properties versionNumber).versionNumber + 1
-        Set-ADObject $dn -Replace @{ versionNumber = $ver }
-        (Get-Content "$gpo\GPT.INI") -replace '^Version=\d+', "Version=$ver" | Set-Content "$gpo\GPT.INI" -Encoding ASCII
-        gpupdate /target:computer /force | Out-Null
-        Log 'Default Domain Policy GPO updated with the password + lockout values'
+    foreach ($f in @(Get-ADFineGrainedPasswordPolicy -Filter * -ErrorAction SilentlyContinue)) {
+      $to = @($f.AppliesTo | ForEach-Object { ($_ -split ',')[0] -replace '^CN=', '' }) -join ', '
+      Write-Host "Fine-grained policy '$($f.Name)' overrides the domain policy for: $to"
+      Write-Host "  min length $($f.MinPasswordLength), complexity $($f.ComplexityEnabled), history $($f.PasswordHistoryCount), max age $($f.MaxPasswordAge), lockout $($f.LockoutThreshold), reversible $($f.ReversibleEncryptionEnabled)"
+      if (Ask '  Give it the same values as the domain policy?') {
+        Try-Do "fine-grained policy $($f.Name) set to the domain values" { Set-ADFineGrainedPasswordPolicy -Identity $f @AdPolicy }
       }
     }
+    Sync-GpoInfs 'System Access' $PolicyValues $DomainGpo
+    Sync-GpoInfs 'Kerberos Policy' $KerberosValues $DomainGpo
   } else {
     $inf = "$env:TEMP\cp-secpol.inf"
     $body = "[Unicode]`r`nUnicode=yes`r`n[System Access]`r`n"
@@ -496,7 +590,7 @@ function Step-Policy {
     $body += "[Version]`r`nsignature=`"`$CHICAGO`$`"`r`nRevision=1`r`n"
     Set-Content -Path $inf -Value $body -Encoding Unicode
     secedit /configure /db "$env:TEMP\cp-secpol.sdb" /cfg $inf /areas SECURITYPOLICY /quiet | Out-Null
-    if ($LASTEXITCODE -eq 0) { Log 'local policy: min length 12, complexity, history 24, age 1-90 days, no reversible encryption, lockout 5 / 15 min' }
+    if ($LASTEXITCODE -eq 0) { Log 'local policy: min length 14, complexity, history 24, age 1-90 days, no reversible encryption, lockout 5 / 15 min, no anonymous SID lookup' }
     else { Warn "secedit returned $LASTEXITCODE. See $env:windir\security\logs\scesrv.log" }
     net accounts | Write-Host
   }
@@ -523,6 +617,11 @@ $SensitiveRights = [ordered]@{
   SeSyncAgentPrivilege = 'Synchronize directory service data'; SeMachineAccountPrivilege = 'Add workstations to domain'
 }
 
+$GuestSids = '^(S-1-5-32-546|S-1-5-7|S-1-5-21-.*-(501|514))$'
+$GuestDeny = [ordered]@{
+  SeDenyNetworkLogonRight = 'network'; SeDenyInteractiveLogonRight = 'local'; SeDenyRemoteInteractiveLogonRight = 'Remote Desktop'
+  SeDenyBatchLogonRight = 'batch job'; SeDenyServiceLogonRight = 'service'
+}
 $BroadSids = '^(S-1-5-21-.*|S-1-1-0|S-1-5-32-545|S-1-5-32-546|S-1-5-11|S-1-5-7|S-1-5-4)$'
 
 function Step-Rights {
@@ -530,27 +629,39 @@ function Step-Rights {
   $inf = "$env:TEMP\cp-rights.inf"
   secedit /export /cfg $inf /areas USER_RIGHTS /quiet | Out-Null
   Copy-Item $inf "$Bak\rights-before.inf" -ErrorAction SilentlyContinue
-  $changed = [ordered]@{}
+  $changed = [ordered]@{}; $deny = @{}
   $found = $false
   foreach ($line in Get-Content $inf) {
     if ($line -notmatch '^\s*(Se\w+)\s*=\s*(.*)$') { continue }
     $right = $Matches[1]; $vals = @($Matches[2] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if (-not $SensitiveRights.Contains($right)) { continue }
+    if ($right -like 'SeDeny*') { $deny[$right] = $vals; continue }
+    $logon = $right -like 'Se*LogonRight'
+    if (-not $logon -and -not $SensitiveRights.Contains($right)) { continue }
+    $bad = if ($logon) { $GuestSids } else { $BroadSids }
+    $what = if ($logon) { 'Log on / connect' } else { $SensitiveRights[$right] }
     $keep = @()
     foreach ($v in $vals) {
       $sid = if ($v.StartsWith('*')) { $v.Substring(1) } else { Resolve-Name $v }
       $name = if ($v.StartsWith('*')) { Resolve-Sid $sid } else { $v }
       $dcDefault = $IsDC -and $right -eq 'SeMachineAccountPrivilege' -and $sid -eq 'S-1-5-11'
-      if ($sid -and $sid -match $BroadSids -and -not $dcDefault) {
+      if ($sid -and $sid -match $bad -and -not $dcDefault) {
         $found = $true
-        if (Ask "'$name' has '$($SensitiveRights[$right])' ($right). Remove it?") { continue }
+        if (Ask "'$name' has '$what' ($right). Remove it?") { continue }
       }
       $keep += $v
     }
     if ($keep.Count -ne $vals.Count) { $changed[$right] = $keep -join ',' }
   }
   if (-not $found) { Write-Host '  No regular users or broad groups hold sensitive rights.' }
+  $missing = @($GuestDeny.Keys | Where-Object {
+    $have = @($deny[$_] | Where-Object { $_ } | ForEach-Object { if ($_.StartsWith('*')) { $_.Substring(1) } else { Resolve-Name $_ } })
+    $have -notcontains 'S-1-5-32-546'
+  })
+  if ($missing.Count -and (Ask "Guests are not denied these logon types: $(($missing | ForEach-Object { $GuestDeny[$_] }) -join ', '). Deny them?")) {
+    foreach ($r in $missing) { $changed[$r] = (@($deny[$r] | Where-Object { $_ }) + '*S-1-5-32-546') -join ',' }
+  }
   if ($changed.Count) {
+    Sync-GpoInfs 'Privilege Rights' $changed $DcGpo
     $body = "[Unicode]`r`nUnicode=yes`r`n[Version]`r`nsignature=`"`$CHICAGO`$`"`r`nRevision=1`r`n[Privilege Rights]`r`n"
     foreach ($k in $changed.Keys) { $body += "$k = $($changed[$k])`r`n" }
     Set-Content -Path $inf -Value $body -Encoding Unicode
@@ -576,6 +687,7 @@ function Step-SecOptions {
   $nl  = 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
   $wl  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 
+  Set-Reg $srv AutoDisconnect 15; Set-Reg $srv EnableForcedLogoff 1
   Set-Reg $srv RequireSecuritySignature 1; Set-Reg $srv EnableSecuritySignature 1; Set-Reg $srv RestrictNullSessAccess 1
   Set-Reg $wks RequireSecuritySignature 1; Set-Reg $wks EnableSecuritySignature 1; Set-Reg $wks EnablePlainTextPassword 0
   Try-Do 'SMB signing required (server + client)' {
@@ -585,15 +697,22 @@ function Step-SecOptions {
 
   Set-Reg $lsa LimitBlankPasswordUse 1; Set-Reg $lsa NoLMHash 1; Set-Reg $lsa LmCompatibilityLevel 5
   Set-Reg $lsa RestrictAnonymous 1; Set-Reg $lsa RestrictAnonymousSAM 1; Set-Reg $lsa EveryoneIncludesAnonymous 0
+  Set-Reg $lsa DisableDomainCreds 1; Set-Reg $lsa ForceGuest 0; Set-Reg $lsa UseMachineId 1; Set-Reg $lsa RunAsPPL 1
+  Set-Reg $lsa CrashOnAuditFail 0; Set-Reg "$lsa\MSV1_0" AllowNullSessionFallback 0
+  if (-not $IsDC) { Set-Reg $lsa RestrictRemoteSAM 'O:BAG:BAD:(A;;RC;;;BA)' String }
   Set-Reg "$lsa\MSV1_0" NTLMMinClientSec 537395200; Set-Reg "$lsa\MSV1_0" NTLMMinServerSec 537395200
   Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' UseLogonCredential 0
 
   Set-Reg $nl RequireSignOrSeal 1; Set-Reg $nl SealSecureChannel 1; Set-Reg $nl SignSecureChannel 1; Set-Reg $nl RequireStrongKey 1
+  Set-Reg $nl DisablePasswordChange 0; Set-Reg $nl MaximumPasswordAge 30
+  if ($IsDC) { Set-Reg $nl RefusePasswordChange 0 }
 
   Set-Reg $sys EnableLUA 1; Set-Reg $sys ConsentPromptBehaviorAdmin 2; Set-Reg $sys PromptOnSecureDesktop 1
   Set-Reg $sys EnableInstallerDetection 1; Set-Reg $sys EnableVirtualization 1; Set-Reg $sys FilterAdministratorToken 1
   Set-Reg $sys LocalAccountTokenFilterPolicy 0; Set-Reg $sys DontDisplayLastUserName 1; Set-Reg $sys DisableCAD 0
   Set-Reg $sys InactivityTimeoutSecs 900
+  Set-Reg $sys ConsentPromptBehaviorUser 0; Set-Reg $sys EnableSecureUIAPaths 1; Set-Reg $sys EnableUIADesktopToggle 0
+  Set-Reg $sys ShutdownWithoutLogon 0; Set-Reg $sys UndockWithoutLogon 0
   Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI' EnumerateAdministrators 0
   Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI' DisablePasswordReveal 1
 
@@ -603,6 +722,27 @@ function Step-SecOptions {
     if (Ask 'Delete it?') { Remove-ItemProperty $wl -Name DefaultPassword; Log 'removed Winlogon DefaultPassword' }
   }
   Set-Reg $wl AutoAdminLogon '0' String
+  Set-Reg $wl AllocateCDRoms '1' String; Set-Reg $wl AllocateFloppies '1' String; Set-Reg $wl AllocateDASD '0' String
+  Set-Reg $wl CachedLogonsCount '4' String; Set-Reg $wl PasswordExpiryWarning 14; Set-Reg $wl ScRemoveOption '1' String
+
+  $sm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+  Set-Reg "$sm\Memory Management" ClearPageFileAtShutdown 1
+  Set-Reg $sm ProtectionMode 1; Set-Reg $sm SafeDllSearchMode 1; Set-Reg "$sm\Kernel" ObCaseInsensitive 1
+  Set-Reg "$sm\Kernel" DisableExceptionChainValidation 0
+  Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Providers\LanMan Print Services\Servers' AddPrinterDrivers 1
+  Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint' RestrictDriverInstallationToAdministrators 1
+  Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' AlwaysInstallElevated 0
+  foreach ($side in 'Client', 'Service') {
+    Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\$side" AllowBasic 0
+    Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\$side" AllowUnencryptedTraffic 0
+  }
+  Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Client' AllowDigest 0
+  Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' NoAutoplayfornonVolume 1
+  $nx = "$(bcdedit /enum '{current}' 2>$null | Where-Object { $_ -match '^nx\s' })"
+  if ($nx -match 'AlwaysOff|OptIn') {
+    bcdedit /set '{current}' nx OptOut | Out-Null
+    if ($LASTEXITCODE -eq 0) { Log "DEP: OptOut (was $(($nx -split '\s+')[1]))" } else { Warn 'Could not turn DEP on with bcdedit.' }
+  }
 
   Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' fAllowToGetHelp 0
   Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' NoDriveTypeAutoRun 255
@@ -620,7 +760,69 @@ function Step-SecOptions {
     [Microsoft.Win32.Registry]::SetValue($k, 'NullSessionShares', [string[]]@(), [Microsoft.Win32.RegistryValueKind]::MultiString)
     [Microsoft.Win32.Registry]::SetValue($k, 'NullSessionPipes', $pipes, [Microsoft.Win32.RegistryValueKind]::MultiString)
   }
+  Sync-GpoInfs 'Registry Values' $script:RegSet
   Warn 'Some of these apply after a reboot or log off.'
+}
+
+$AclOk = '^(S-1-5-18|S-1-5-9|S-1-5-10|S-1-3-0|S-1-5-32-544|S-1-5-21-.*-(498|512|516|518|519|521|526|527))$'
+$ReplRights = '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2', '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2', '89e95b76-444d-4c62-991a-0facbeda640c', '00000000-0000-0000-0000-000000000000'
+
+function Get-RiskyAces($acl) {
+  foreach ($r in $acl.Access) {
+    if ("$($r.AccessControlType)" -ne 'Allow' -or $r.IsInherited) { continue }
+    $sid = try { $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { "$($r.IdentityReference)" }
+    if ($sid -match $AclOk) { continue }
+    $rights = "$($r.ActiveDirectoryRights)"
+    if ($rights -match 'GenericAll|GenericWrite|WriteDacl|WriteOwner' -or ($rights -match 'ExtendedRight' -and $ReplRights -contains "$($r.ObjectType)")) { $r }
+  }
+}
+
+function Review-Directory {
+  $d = Get-ADDomain
+  $dn = $d.DistinguishedName
+  Hdr 'Active Directory permissions that give control of the domain (DCSync, AdminSDHolder)'
+  $any = $false
+  foreach ($t in $dn, "CN=AdminSDHolder,CN=System,$dn") {
+    $acl = Get-Acl "AD:\$t"
+    $acl.Sddl | Set-Content (Join-Path $Bak "acl-$(($t -split ',')[0] -replace '\W', '_').sddl")
+    foreach ($r in @(Get-RiskyAces $acl)) {
+      $any = $true
+      $what = if ("$($r.ObjectType)" -like '1131f6a*' -or "$($r.ObjectType)" -like '89e95b76*') { 'copy every password hash (DCSync)' } else { "$($r.ActiveDirectoryRights)" }
+      if (Ask "'$($r.IdentityReference)' can $what on $t. Remove it?") {
+        Try-Do "AD: removed $($r.IdentityReference) ($what) from $t" { $acl.RemoveAccessRuleSpecific($r); Set-Acl "AD:\$t" $acl }
+      }
+    }
+  }
+  if (-not $any) { Write-Host '  none' }
+
+  $o = Get-ADObject $dn -Properties 'ms-DS-MachineAccountQuota'
+  if ($o.'ms-DS-MachineAccountQuota' -gt 0 -and (Ask "Any domain user can join $($o.'ms-DS-MachineAccountQuota') computers to the domain. Set that to 0 (admins still can)?")) {
+    Try-Do 'ms-DS-MachineAccountQuota = 0' { Set-ADDomain -Identity $dn -Replace @{ 'ms-DS-MachineAccountQuota' = 0 } }
+  }
+  $ds = Get-ADObject "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)" -Properties dSHeuristics
+  $h = "$($ds.dSHeuristics)"
+  if ($h.Length -ge 7 -and $h[6] -eq '2' -and (Ask "dSHeuristics is $h, which lets anyone read the directory without logging in (anonymous LDAP). Turn that off?")) {
+    Try-Do 'anonymous LDAP off (dSHeuristics)' { Set-ADObject $ds -Replace @{ dSHeuristics = $h.Substring(0, 6) + '0' + $h.Substring(7) } }
+  }
+  foreach ($m in @(Get-ADObject -LDAPFilter '(objectSid=S-1-5-32-554)' -Properties member | ForEach-Object { $_.member } | Where-Object { $_ -match '^CN=(S-1-1-0|S-1-5-7),' })) {
+    $n = Resolve-Sid (($m -split ',')[0] -replace '^CN=', '')
+    if (Ask "'$n' is in Pre-Windows 2000 Compatible Access, so it can read every account. Remove it?") {
+      Try-Do "removed $n from Pre-Windows 2000 Compatible Access" { Set-ADObject (Get-ADObject -LDAPFilter '(objectSid=S-1-5-32-554)') -Remove @{ member = $m } }
+    }
+  }
+  $dsrm = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue).DsrmAdminLogonBehavior
+  if ($dsrm -and (Ask "DsrmAdminLogonBehavior = ${dsrm}: the DC's recovery administrator can log on while AD runs (a known backdoor). Set it to 0?")) {
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' DsrmAdminLogonBehavior 0
+  }
+
+  Hdr 'Group Policy objects (look through any you do not know in gpmc.msc)'
+  if (Get-Command Get-GPO -ErrorAction SilentlyContinue) { Show (Get-GPO -All | Select-Object DisplayName, GpoStatus, ModificationTime, Id) }
+  Hdr 'Passwords stored in Group Policy files (cpassword)'
+  $sysvol = Split-Path (Get-PoliciesDir)
+  $files = @(Get-ChildItem -LiteralPath $sysvol -Recurse -Force -File -ErrorAction SilentlyContinue)
+  Review-Files @($files | Where-Object { $_.Extension -eq '.xml' } | Select-String -Pattern 'cpassword="[^"]+"' -List | ForEach-Object { $_.Path })
+  Hdr 'Scripts, programs and scheduled tasks handed out by Group Policy or NETLOGON'
+  Review-Files @($files | Where-Object { $_.Name -match '\.(ps1|bat|cmd|vbs|vbe|js|hta|exe|dll|msi)$|^(Immediate|Scheduled)Tasks\.xml$' } | ForEach-Object { $_.FullName })
 }
 
 function Step-Domain {
@@ -649,8 +851,19 @@ function Step-Domain {
         Try-Do "delegation off: $($o.SamAccountName)" { Set-ADAccountControl -Identity $o -TrustedForDelegation $false -TrustedToAuthForDelegation $false }
       }
     }
+    Review-Directory
   }
   if ($dns) {
+    Hdr 'DNS server settings'
+    $dp = 'HKLM:\SYSTEM\CurrentControlSet\Services\DNS\Parameters'
+    Set-Reg $dp TcpReceivePacketSize 0xFF00
+    Set-Reg $dp SecureResponses 1
+    Set-Reg $dp EnableVersionQuery 0
+    $dll = (Get-ItemProperty $dp -ErrorAction SilentlyContinue).ServerLevelPluginDll
+    if ($dll -and (Ask "The DNS service loads an extra DLL as SYSTEM: $dll. Remove it?")) { Remove-ItemProperty $dp -Name ServerLevelPluginDll; Log "removed DNS ServerLevelPluginDll $dll" }
+    $fwd = @((Get-DnsServerForwarder -ErrorAction SilentlyContinue).IPAddress) -join ', '
+    Write-Host "  Forwarders (unknown names are looked up there): $(if ($fwd) { $fwd } else { 'none' })"
+    if (Ask 'Restart the DNS service now so these load?') { Try-Do 'restarted DNS' { Restart-Service DNS -Force } }
     Hdr 'DNS zones: zone transfers and dynamic updates'
     $zones = @(Get-DnsServerZone -ErrorAction SilentlyContinue |
       Where-Object { $_.ZoneType -eq 'Primary' -and -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' })
@@ -668,6 +881,7 @@ function Step-Domain {
       }
     }
   }
+  Sync-GpoInfs 'Registry Values' $script:RegSet
   Warn 'The LDAP and Netlogon settings may need a reboot.'
 }
 
@@ -784,6 +998,7 @@ function Step-Defender {
       if (Ask "Group Policy Defender exclusion ($t): '$n'. Delete?") { Remove-ItemProperty -Path $k -Name $n; Log "deleted policy exclusion $t $n" }
     }
   }
+  Review-GpoReg @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender', 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection') '^Disable' 1
   try { $mp = Get-MpPreference -ErrorAction Stop }
   catch {
     Warn 'Defender is not available. On Server: Install-WindowsFeature Windows-Defender, reboot, run this step again.'
@@ -820,6 +1035,16 @@ function Step-Defender {
 function Step-Firewall {
   Hdr 'Firewall'
   if ((Get-Service MpsSvc).Status -ne 'Running') { Try-Do 'started firewall service' { Start-Service MpsSvc } }
+  $fw = 'SOFTWARE\Policies\Microsoft\WindowsFirewall'
+  foreach ($pr in 'DomainProfile', 'StandardProfile', 'PrivateProfile', 'PublicProfile') {
+    $p = Get-ItemProperty "HKLM:\$fw\$pr" -ErrorAction SilentlyContinue
+    foreach ($n in 'EnableFirewall', 'DefaultInboundAction') {
+      if ($p -and $null -ne $p.$n -and $p.$n -eq 0 -and (Ask "Policy WindowsFirewall\$pr\$n = 0 overrides the firewall settings and opens it. Delete it?")) {
+        Remove-ItemProperty "HKLM:\$fw\$pr" -Name $n; Log "deleted firewall policy $pr\$n"
+      }
+    }
+    Review-GpoReg @("HKLM\$fw\$pr") '^(EnableFirewall|DefaultInboundAction)$' 0
+  }
   Try-Do 'firewall on for all profiles, inbound blocked by default, dropped packets logged' {
     Set-NetFirewallProfile -Profile Domain, Public, Private -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -NotifyOnListen True -LogBlocked True
   }
@@ -961,8 +1186,11 @@ $RiskySvcs = [ordered]@{
   icssvc = 'hotspot'; XblAuthManager = 'xbox'; XblGameSave = 'xbox'; XboxNetApiSvc = 'xbox'; MSFTPSVC = '\bFTP'
   sshd = 'SSH'; tvnserver = 'VNC'; uvnc_service = 'VNC'; vncserver = 'VNC'; WinVNC4 = 'VNC'; 'FileZilla Server' = '\bFTP'
   'Apache2.4' = 'apache|web ?server|web ?site|\bhttp'; MySQL = 'mysql|database'; MySQL80 = 'mysql|database'
-  MSSQLSERVER = 'SQL Server|database'; SMTPSVC = 'SMTP|mail'; DHCPServer = 'DHCP'; WMSvc = 'IIS|web ?server|web ?site'; LPDSVC = 'print|LPD'
+  MSSQLSERVER = 'SQL Server|database'; SMTPSVC = 'SMTP|mail'; DHCPServer = 'DHCP'; RasAuto = '\bVPN\b|remote access'; WMPNetworkSvc = 'media (shar|stream)'; MSiSCSI = 'iSCSI'; WMSvc = 'IIS|web ?server|web ?site'; LPDSVC = 'print|LPD'
 }
+
+$NeededSvcs = 'EventLog', 'BFE', 'MpsSvc', 'WinDefend', 'CryptSvc', 'W32Time', 'Schedule'
+$NeededDcSvcs = 'NTDS', 'Kdc', 'Netlogon', 'DNS', 'DFSR', 'ADWS', 'LanmanServer', 'LanmanWorkstation'
 
 function Step-Services {
   Hdr 'Services: keep only what the README needs'
@@ -989,8 +1217,24 @@ function Step-Services {
     } elseif ($a -match '^k' -and $name -eq 'TermService') {
       $rdp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
       Set-Reg $rdp UserAuthentication 1; Set-Reg $rdp SecurityLayer 2; Set-Reg $rdp MinEncryptionLevel 3
+      $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+      Set-Reg $ts UserAuthentication 1; Set-Reg $ts SecurityLayer 2; Set-Reg $ts MinEncryptionLevel 3
+      Set-Reg $ts fPromptForPassword 1; Set-Reg $ts fEncryptRPCTraffic 1
     }
   }
+  Hdr 'Services that should be running (event log, firewall, Defender, time; AD and DNS on a DC)'
+  $need = @($NeededSvcs) + @(if ($IsDC) { $NeededDcSvcs })
+  $fixed = $false
+  foreach ($name in $need) {
+    $s = Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction SilentlyContinue
+    if (-not $s -or ($s.StartMode -ne 'Disabled' -and $s.State -eq 'Running')) { continue }
+    $fixed = $true
+    Try-Do "service $name on (was $($s.State)/$($s.StartMode))" {
+      if ($s.StartMode -eq 'Disabled') { Set-Service -Name $name -StartupType Automatic }
+      Start-Service -Name $name
+    }
+  }
+  if (-not $fixed) { Write-Host '  all running' }
 }
 
 function Mount-UserHives {
@@ -1057,6 +1301,27 @@ function Step-Backdoors {
     $v = (Get-ItemProperty $k -ErrorAction SilentlyContinue).AppInit_DLLs
     if ($v -and (Ask "AppInit_DLLs = $v. Clear it?")) { Set-Reg $k AppInit_DLLs '' String; Set-Reg $k LoadAppInit_DLLs 0 }
   }
+
+  Hdr 'LSA packages (DLLs that see every password)'
+  $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+  $std = [ordered]@{ 'Notification Packages' = 'scecli|rassfm'; 'Authentication Packages' = 'msv1_0'; 'Security Packages' = 'kerberos|msv1_0|schannel|wdigest|tspkg|pku2u|cloudap|negoexts' }
+  $odd = $false
+  foreach ($n in $std.Keys) {
+    $cur = @((Get-ItemProperty $lsa -ErrorAction SilentlyContinue).$n)
+    foreach ($x in @($cur | Where-Object { $_ -and $_.Trim('" ') -and $_ -notmatch "^($($std[$n]))$" })) {
+      $odd = $true
+      if (Ask "LSA $n loads '$x', which is not a Windows default. Remove it?") {
+        $cur = @($cur | Where-Object { $_ -ne $x })
+        Try-Do "LSA ${n}: removed $x" { Set-ItemProperty $lsa -Name $n -Value ([string[]]$cur) -Type MultiString }
+      }
+    }
+  }
+  if (-not $odd) { Write-Host '  only the defaults' }
+
+  Hdr 'PowerShell profiles (run every time PowerShell starts)'
+  $prof = @("$env:windir\System32\WindowsPowerShell\v1.0", "$env:windir\SysWOW64\WindowsPowerShell\v1.0") +
+    @(Get-ChildItem C:\Users -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)\Documents\WindowsPowerShell"; "$($_.FullName)\Documents\PowerShell" })
+  Review-Files @(Get-ChildItem $prof -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*profile.ps1' } | ForEach-Object { $_.FullName })
 
   Hdr 'Startup folders'
   $startup = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp") +

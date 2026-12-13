@@ -57,6 +57,9 @@ Finds a README saved from the browser with Ctrl+S: the newest file on a Desktop,
 ### session_env
 Copies the environment (DISPLAY, Wayland, D-Bus...) of a user's running desktop session, so programs started as that user show up on their screen.
 
+### ini_set
+Sets one `key=value` inside a `[section]` of an INI file such as GDM's `daemon.conf`, removing other copies of the key in that section and adding the section if it is missing.
+
 ### as_user
 Runs a command as a user inside their desktop session, using `session_env`. If there is no session, it builds a basic environment (HOME, DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, D-Bus) instead.
 
@@ -112,11 +115,11 @@ Installs sudo if missing. Shows the authorized users and admins read from the RE
 - offers to delete any other account with UID 0 (a second root). An authorized user with UID 0 is moved to a normal UID instead.
 - for accounts in the system range (UID below 1000) that can still log in and are not on the list: delete, lock (no shell, no password) or keep
 - offers to create README users that do not exist
-- offers to remove anyone who is not a README admin from sudo, admin, wheel, adm, lxd, docker, lpadmin and sambashare, and anyone at all from disk and shadow
+- offers to remove anyone who is not a README admin from sudo, admin, wheel, adm, lxd, docker, lpadmin and sambashare, and anyone at all from disk, shadow and nopasswdlogin (members of nopasswdlogin get past the login screen without a password)
 - offers to fix accounts whose primary group is one of those groups
 - offers to add README admins to sudo
 - creates the groups the README asks for, adds their members and offers to remove anyone else. You can also type in groups it missed.
-- asks for one new password for all authorized users except you (blank skips this)
+- asks for one new password for all authorized users except you (blank skips this). It needs 14+ characters with all four kinds; if the password policy refuses it, the script says so.
 - sets password aging for each authorized user: maximum 90 days, minimum 7, warning 14, and the account locks if the password stays expired for 30 days
 - asks which accounts must change their password at next login
 - offers to lock the root password
@@ -127,17 +130,23 @@ Backs up sudoers to `/root/sudoers-backup.tgz`. It shows risky lines one at a ti
 ### step_passwords
 - `login.defs`: maximum age 90 days, minimum 7, warning 14, SHA512 hashing, UMASK 027
 - new accounts lock if their password stays expired for 30 days
-- pwquality: minimum length 12, at least one upper case letter, lower case letter, digit and symbol
+- pwquality: minimum length 14, at least one upper case letter, lower case letter, digit and symbol, no character 3+ times in a row, no dictionary words, not the username or real name (GECOS), enforced for root too. Length, character kinds and the GECOS check are also set on the `pam_pwquality` line in `common-password`.
 - faillock: lock for 15 minutes after 5 failed logins, set up through `pam-auth-update`
 - PAM: removes `nullok` (empty passwords), remembers the last 5 passwords
 - offers to lock accounts that have no password
 
 At the end it tells you to test `su - $ME` in a new terminal before closing the root shell, because a broken PAM setup can lock you out.
 
+### pam_block_root
+Adds `pam_succeed_if.so user != root` to the GDM, LightDM and SDDM files in `/etc/pam.d` where it is missing, so root cannot log in on the login screen.
+
 ### step_login
-- LightDM (Mint, Debian MATE): guest login off, autologin commented out
-- GDM (Debian GNOME): automatic and timed login off. It also offers to hide the user list on the login screen.
+- LightDM (Mint, Debian MATE): guest login, XDMCP and VNC off, autologin commented out, user list hidden
+- GDM (`daemon.conf` on Debian, `custom.conf` on Ubuntu): automatic and timed login off, root login off, XDMCP off, no TCP connections to X, user list hidden
 - SDDM (KDE): autologin commented out
+- root blocked on all of them with `pam_block_root`
+
+With the user list hidden you type your username to log in.
 
 ### step_firewall
 Installs ufw, denies incoming and allows outgoing traffic, turns logging on and enables it. Services kept in `step_services` open their own ports.
@@ -145,12 +154,15 @@ Installs ufw, denies incoming and allows outgoing traffic, turns logging on and 
 ### step_kernel
 Writes hardened values to `/etc/sysctl.conf` and loads them:
 - SYN cookies on
-- no IP forwarding, ICMP redirects or source routing
+- no IP forwarding, ICMP redirects or source routing (for existing and new interfaces, IPv4 and IPv6)
 - reverse-path filtering on, and odd ("martian") packets logged
 - broadcast pings ignored
 - full ASLR
 - protected symlinks and hardlinks
 - no core dumps from SUID programs
+- kernel log and kernel addresses hidden from normal users
+
+Debian 13 no longer reads `/etc/sysctl.conf` at boot, so it links the file into `/etc/sysctl.d` if that link is missing.
 
 It also fixes the owner and permissions of shadow/gshadow (640), passwd/group (644, including their `-` backups) and sudoers (440), and makes `/tmp` and `/var/tmp` sticky (1777).
 
@@ -210,7 +222,7 @@ Looks for persistence. It asks before commenting out, deleting, changing or kill
 If you kill something and it comes back, its autostart is still somewhere, so run the step again.
 
 ### step_media
-Lists media files (mp3, mp4, wav, mkv, ...) in /home, /root, /srv, /var/www, /opt and /tmp, skipping `/opt/CyberPatriot`, and asks once whether to delete all of them.
+Lists media files (mp3, mp4, ogg, wav, mkv, webm, ...) in /home, /root, /srv, /var/www, /opt and /tmp, skipping `/opt/CyberPatriot`, and asks once whether to delete all of them.
 
 ### step_files
 - Files with passwords or personal data. It matches file names (password, cred, secret, `.kdbx`, ssn, credit, customer, `.pcap`) and file contents (`password:` or `password=`, SSN-shaped and credit-card-shaped numbers). READMEs are left out, because the CyberPatriot README lists passwords.
@@ -224,7 +236,8 @@ Each file is reviewed with `review_files`, so answer forensics questions about t
 - flags `APT::Periodic` settings that turn updates off
 - unmasks and enables the APT timers
 - turns on automatic updates in GNOME Software and Mint Update Manager
-- runs `apt-get full-upgrade`
+- runs `apt-get full-upgrade`, then updates snaps and system flatpaks if those are used
+- says so if a newer kernel is installed than the one running, because it needs a reboot
 
 It reminds you to check the update settings in the GUI too.
 
@@ -257,6 +270,9 @@ Sets one option in the `[global]` section of `/etc/samba/smb.conf`, replacing it
 
 ### harden_samba
 No guest mapping, `restrict anonymous = 2`, no guest user shares, SMB2 minimum, encryption required, and `guest ok`/`public` turned off on every share. It restarts Samba if `testparm` passes and opens the Samba ports.
+
+### harden_postfix
+Shows which networks may send mail through the server (`mynetworks`) and sets it to this machine only, unless you type others. `0.0.0.0/0` there makes it an open relay. It also limits relaying to those networks and logged-in users, turns off `VRFY`, requires HELO and hides the version in the banner. It prints settings in `master.cf` that would override this. It asks whether to accept mail only from this machine; if not, it opens port 25. Postfix restarts only if `postfix check` passes.
 
 ### harden_mysql
 Offers to bind MySQL/MariaDB to 127.0.0.1 and turns off `local-infile`. It lists the database users and offers to delete anonymous users, remote root logins and the test database, then restarts the server.

@@ -141,7 +141,7 @@ FreeBSD has no account lockout module in base; `MaxAuthTries` in the SSH hardeni
 - marks the console `insecure` in `/etc/ttys`, so single-user mode asks for the root password
 - offers to switch terminals that log someone in automatically (`getty al.*`) back to the normal login prompt
 - checks `/etc/gettytab` for `al=` (autologin) in entries other than FreeBSD's own `autologin`/`al.*` ones, and offers to remove it
-- turns off guest and autologin in LightDM, SDDM, SLiM and GDM if they are installed
+- turns off guest and autologin in LightDM, SDDM, SLiM and GDM if they are installed, plus XDMCP (remote login screens) in LightDM and GDM, root login in GDM, and the user list in LightDM
 
 ### allow_port
 If pf is on, adds a rule to `/etc/pf.conf` that lets one port in and reloads pf. Services kept in `step_services` use it.
@@ -172,6 +172,7 @@ Lists the packages installed on purpose, newest first, and removes the numbers y
 Called by `step_services` for services you keep:
 - SSH: no root login, no empty passwords, no X11 forwarding, 3 tries, PAM on. `sshd -t` checks the config before the restart.
 - base `ftpd`: offers to delete the `ftp` account (which turns on anonymous FTP) and blocks root in `/etc/ftpusers`
+- Postfix: only this machine may relay mail unless you type other networks, `VRFY` off, HELO required, plain banner. It asks whether to accept mail from other machines at all.
 - vsftpd: no anonymous login or uploads, users kept in their home folders, transfer log on
 - PHP: `php.ini` from `php.ini-production`, errors hidden, no remote includes, shell functions disabled
 - Apache and nginx: no version banner, no directory listings, then PHP, then a config test before the restart

@@ -496,6 +496,13 @@ step_login() {
   for f in /usr/local/etc/lightdm/lightdm.conf /usr/local/etc/lightdm/lightdm.conf.d/*.conf; do
     [ -f "$f" ] || continue
     sed -i '' -E 's/^allow-guest=.*/allow-guest=false/; s/^(autologin-user.*)/#\1/' "$f" && log "lightdm: guest off, autologin commented out in $f"
+    grep -q '^\[Seat:\*\]' "$f" && {
+      sed -i '' -E '/^#?greeter-(hide-users|show-manual-login)[[:space:]]*=/d' "$f"
+      awk '{print} /^\[Seat:\*\]/ && !d {print "greeter-hide-users=true"; print "greeter-show-manual-login=true"; d = 1}' "$f" > "$f.cp" &&
+        cat "$f.cp" > "$f" && rm -f "$f.cp" && log "lightdm: user list hidden in $f (type your username to log in)"
+    }
+    grep -q '^\[XDMCPServer\]' "$f" && ini_set "$f" XDMCPServer enabled false
+    grep -q '^\[VNCServer\]' "$f" && ini_set "$f" VNCServer enabled false
   done
   for f in /usr/local/etc/sddm.conf /usr/local/etc/sddm.conf.d/*.conf; do
     [ -f "$f" ] && grep -qE '^[[:space:]]*User=' "$f" || continue
@@ -509,6 +516,9 @@ step_login() {
   f=/usr/local/etc/gdm/custom.conf
   if [ -f $f ]; then
     sed -i '' -E 's/^[[:space:]]*(AutomaticLoginEnable|TimedLoginEnable)[[:space:]]*=.*/\1=false/' $f && log "gdm: automatic login off"
+    ini_set $f security AllowRoot false
+    ini_set $f security DisallowTCP true
+    ini_set $f xdmcp Enable false
   fi
 }
 
@@ -767,6 +777,27 @@ harden_mysql() {
   service mysql-server restart
 }
 
+harden_postfix() {
+  local net
+  echo "Networks that may send mail through this server now: $(postconf -h mynetworks 2>/dev/null)"
+  echo "0.0.0.0/0 or ::/0 there makes it an open relay. Add a network only if the README asks for it."
+  prompt net "Trusted networks [127.0.0.0/8 [::1]/128]: "
+  net=${net:-127.0.0.0/8 [::1]/128}
+  postconf -e "mynetworks = $net" && log "postfix: mynetworks = $net"
+  postconf -e 'mynetworks_style = host' 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' \
+    'smtpd_banner = $myhostname ESMTP' 'smtpd_relay_restrictions = permit_mynetworks permit_sasl_authenticated defer_unauth_destination' &&
+    log "postfix: relaying only for trusted networks, VRFY off, HELO required, plain banner"
+  if grep -nE '^[^#]*-o[[:space:]]*(mynetworks|smtpd_(relay|recipient)_restrictions)' /usr/local/etc/postfix/master.cf; then
+    echo "^ these lines in master.cf override the settings above, check them"
+  fi
+  if ask "Only accept mail from this machine (inet_interfaces = loopback-only)? No if it must receive mail from others."; then
+    postconf -e 'inet_interfaces = loopback-only' && log "postfix: inet_interfaces = loopback-only"
+  else
+    allow_port tcp 25
+  fi
+  if postfix check; then service postfix restart; else echo "postfix check failed, look at /usr/local/etc/postfix/main.cf."; fi
+}
+
 harden_inetd() {
   echo "Services inetd starts (telnet, ftp, tftp and the r-commands are unsafe):"
   review_lines "$(grep -nHvE '^[[:space:]]*(#|$)' /etc/inetd.conf)"
@@ -824,7 +855,8 @@ svc_keep() {
     mysql-server) harden_mysql ;;
     inetd) harden_inetd ;;
     named|unbound) allow_port tcp 53; allow_port udp 53 ;;
-    postfix|sendmail) allow_port tcp 25 ;;
+    postfix) harden_postfix ;;
+    sendmail) allow_port tcp 25 ;;
     dovecot) allow_port tcp 143; allow_port tcp 993 ;;
     cupsd) allow_port tcp 631 ;;
     nfsd|mountd|rpcbind) allow_port tcp 111; allow_port udp 111; allow_port tcp 2049; allow_port udp 2049 ;;
@@ -1047,7 +1079,9 @@ step_media() {
   local list n
   list=$(find /home /root /usr/local/www /srv /tmp /var/tmp -type f \( -iname '*.mp3' -o -iname '*.mp4' \
     -o -iname '*.m4a' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.aac' \
-    -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' -o -iname '*.flv' \) \
+    -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' -o -iname '*.flv' \
+    -o -iname '*.oga' -o -iname '*.ogv' -o -iname '*.opus' -o -iname '*.wma' -o -iname '*.m4v' -o -iname '*.mpg' \
+    -o -iname '*.mpeg' -o -iname '*.webm' -o -iname '*.3gp' -o -iname '*.mid' -o -iname '*.midi' \) \
     ! -path '*CyberPatriot*' 2>/dev/null)
   [ -n "$list" ] || { echo "None found."; return; }
   printf '%s\n' "$list"

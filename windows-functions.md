@@ -41,7 +41,7 @@ Prints objects as a wide table, or `none` when there is nothing to show.
 Runs a block of code with errors turned into exceptions. On success it logs the description; on failure it prints the description with `FAILED` and the error message instead of stopping the script.
 
 ### Set-Reg
-Creates a registry key if needed and sets one value (DWord unless told otherwise), then logs it. Most settings in the script are applied with this.
+Creates a registry key if needed and sets one value (DWord unless told otherwise), then logs it. Most settings in the script are applied with this. It also remembers machine-wide values in `$RegSet`, so `Sync-GpoInfs` can look for Group Policies that would undo them.
 
 ### Review-Files
 Goes through a list of files and folders one at a time. For a folder it shows the first 10 entries; for a small text-type file (txt, csv, ps1, bat, aspx, php, ...) the first 12 lines; otherwise the size and date. It then asks whether to delete it. If the file is still there afterwards, it says the file is probably in use.
@@ -98,6 +98,9 @@ Finds a built-in account by the end of its SID (500 = Administrator, 501 = Guest
 ### Get-GroupUsers
 Lists the user members of a group. If `Get-LocalGroupMember` fails (it breaks when a group contains a deleted account), it falls back to parsing `net localgroup`.
 
+### Get-NestedGroups
+Lists groups that are members of a group. Used to find groups hidden inside the admin groups.
+
 ### Add-ToGroup / Remove-FromGroup
 Add or remove a group member, locally or in AD.
 
@@ -141,22 +144,34 @@ Shows the authorized users and admins read from the README and lets you accept o
 - asks for one new password for all authorized users except you (blank skips this)
 - offers to create README users that do not exist
 - offers to remove anyone who is not a README admin from the admin groups (Administrators, plus Domain/Enterprise/Schema Admins on a DC). It never removes the built-in Administrator.
+- offers to remove README admins from Enterprise Admins and Schema Admins too, because those are for forest-wide changes. They keep Domain Admins.
+- offers to remove groups that sit inside an admin group
 - offers to add README admins who are not administrators
 - offers to remove members of privileged groups that are normally empty, such as Backup Operators, Power Users and Remote Management Users, or Account/Server/Print Operators and DnsAdmins on a DC
 - creates the groups the README asks for, adds their members and offers to remove anyone else
 - lists Remote Desktop Users
 - offers to enable authorized accounts that are disabled
 - sets passwords. Locally it also makes passwords expire, required and changeable by the user. On a DC it also turns off reversible encryption and turns Kerberos pre-auth back on.
+- on a DC, offers to turn pre-auth on for any other account that has it off and to clear service principal names from user accounts, and lists accounts with a logon script or SID history
 - asks which accounts must change their password at next logon
 - disables Guest, and offers to disable the built-in Administrator (not on a DC)
 
 ### Set-InfValues
 Edits `key = value` lines in a security template (INF) file. Used to write the password policy into the Default Domain Policy.
 
+### Get-PoliciesDir / Get-GpoInfs
+Find the security template (`GptTmpl.inf`) of every Group Policy in SYSVOL.
+
+### Sync-GpoInfs
+On a DC, Group Policy puts its own values back within minutes. This compares the values the script just set with every Group Policy that sets them differently, shows old and new, and asks before writing the new ones into that GPO (with a backup and a higher version number).
+
+### Review-GpoReg
+Finds Group Policies that turn off Defender or the firewall through registry policy, and asks before removing that setting.
+
 ### Step-Policy
-Sets these values without asking again: minimum length 12, complexity on, history 24, minimum age 1 day, maximum age 90 days, no reversible encryption, and lockout after 5 bad tries for 15 minutes.
+Sets these values without asking again: minimum length 14, complexity on, history 24, minimum age 1 day, maximum age 90 days, no reversible encryption, lockout after 5 bad tries for 15 minutes, no anonymous SID/name lookup, and users logged off when their hours end.
 - Workstation or member server: applied with `secedit /configure`.
-- Domain controller: applied with `Set-ADDefaultDomainPasswordPolicy`. It then offers to write the same values into the Default Domain Policy GPO (and raise its version number), so `gpupdate` does not put the old values back.
+- Domain controller: applied with `Set-ADDefaultDomainPasswordPolicy`. It offers to give weak fine-grained password policies the same values, because those override the domain policy for the people they apply to. Then `Sync-GpoInfs` offers to write the values, and the default Kerberos ticket lifetimes, into the Default Domain Policy GPO.
 
 It also turns on success and failure auditing for every audit category, and forces the detailed audit settings to win over legacy ones.
 
@@ -165,7 +180,9 @@ Exports the user rights assignments (secpol.msc > User Rights Assignment) and ch
 - regular users and custom groups
 - Everyone, Users, Guests, Authenticated Users, Anonymous or Interactive
 
-The changes are written back with `secedit`. Then it prints the "Deny ..." rights with names in place of SIDs, so you can check that Guests are denied network and RDP logon.
+It also asks before removing Guests or Anonymous from any logon right, and before adding Guests to the "Deny logon" rights where they are missing.
+
+The changes are written back with `secedit`, and on a DC also into the Default Domain Controllers Policy GPO (it asks first), because that GPO sets most of these rights. Then it prints the "Deny ..." rights with names in place of SIDs, so you can check that Guests are denied network and RDP logon.
 
 On a domain controller, Authenticated Users holding "Add workstations to domain" is the Windows default, so the step leaves that one alone.
 
@@ -184,8 +201,27 @@ Sets these registry values without asking again:
 - LDAP client signing negotiated
 - no shares and no named pipes reachable anonymously. On a DC it keeps the three pipes AD needs: netlogon, samr and lsarpc.
 - PowerShell script block logging on
+- page file cleared at shutdown, no shutdown or undocking without logging on, CD-ROM and floppy limited to the person logged on, only admins install printer drivers
+- at most 4 cached logons, saved network passwords off, LSA protection on, standard users cannot elevate
+- WinRM without Basic, Digest or unencrypted traffic; installers never run as SYSTEM for normal users
+- DEP on for all programs (OptOut) if it was off or limited to Windows programs
+
+On a DC, `Sync-GpoInfs` then offers to fix Group Policies with other values.
 
 Some of these need a reboot or log off.
+
+### Get-RiskyAces
+Picks out permissions that give control of the domain: full control, write permissions or owner, and directory replication (DCSync), for anyone except the built-in admin groups and system accounts.
+
+### Review-Directory
+The Active Directory part of the Domain step. It asks before each of these:
+- removing risky permissions on the domain and on AdminSDHolder (the old permissions are saved in the backup folder)
+- setting the number of computers any user can join to the domain to 0
+- turning off anonymous LDAP, and removing Everyone or Anonymous from Pre-Windows 2000 Compatible Access
+- turning off network logon for the DC's recovery (DSRM) administrator
+- deleting Group Policy files with stored passwords (`cpassword`), and scripts, programs and scheduled tasks in SYSVOL or NETLOGON
+
+It also lists every GPO, so you can look through unknown ones in `gpmc.msc`.
 
 ### Step-Domain
 Only does something on a domain controller or a DNS server.
@@ -194,9 +230,9 @@ On a domain controller it sets, without asking again:
 - LDAP server signing required, and LDAP channel binding always
 - Netlogon secure channel enforced for every machine (the Zerologon fix)
 
-It asks before deleting a Netlogon `vulnerablechannelallowlist`, which turns the Zerologon hole back on for the machines it lists. Then it lists users and computers trusted for delegation, except the domain controllers (they are by default), and asks whether to turn delegation off for each.
+It asks before deleting a Netlogon `vulnerablechannelallowlist`, which turns the Zerologon hole back on for the machines it lists. Then it lists users and computers trusted for delegation, except the domain controllers (they are by default), and asks whether to turn delegation off for each, and runs `Review-Directory`.
 
-On a DNS server it goes through each primary zone and asks before:
+On a DNS server it sets the SIGRed workaround, cache pollution protection and a hidden version, asks before removing a plug-in DLL, and shows the forwarders. Then it goes through each primary zone and asks before:
 - turning zone transfers off when any server may request a full copy of the zone
 - changing unauthenticated dynamic updates to Secure (AD-integrated zones) or None
 
@@ -235,7 +271,7 @@ Then, without asking:
 It offers a quick scan in the background. If Defender is missing on Server, it says to install it (the Features step offers that).
 
 ### Step-Firewall
-Starts the firewall service, turns the firewall on for all profiles, blocks inbound by default and logs dropped packets. Then it lists enabled inbound Allow rules that are not part of a built-in Windows rule group (the ones programs or people added), with program, port and profile, and asks whether to disable each one.
+Asks before deleting firewall policies that turn the firewall off or allow everything in. Then it starts the firewall service, turns the firewall on for all profiles, blocks inbound by default and logs dropped packets. Then it lists enabled inbound Allow rules that are not part of a built-in Windows rule group (the ones programs or people added), with program, port and profile, and asks whether to disable each one.
 
 ### Step-IIS
 Skips itself if IIS is not installed. Otherwise, without asking again, it:
@@ -263,9 +299,11 @@ Asks before removing or disabling each of these, so keep anything the README nee
 ### Step-Services
 Goes through services that are risky when not needed: IIS, FTP, Remote Desktop, WinRM, Remote Registry, Print Spooler, SNMP, Telnet, Routing/VPN, Internet Connection Sharing, UPnP/SSDP, Simple TCP/IP, File Sharing (Server), Fax, WebDAV, RPC Locator, Mobile Hotspot, Xbox services, OpenSSH Server, VNC servers, FileZilla Server, Apache, MySQL, SQL Server, SMTP, DHCP Server, IIS remote management and LPD printing. Each is matched against the README's critical services. The default answer is keep when the README seems to mention it and disable when it does not. Without a README there is no default.
 - Disable stops the service and sets it to Disabled. For Remote Desktop it also blocks RDP connections.
-- Keep, for Remote Desktop, requires Network Level Authentication, TLS and high encryption.
+- Keep, for Remote Desktop, requires Network Level Authentication, TLS, high encryption and a password prompt.
 
 Services that are already stopped and disabled are skipped. On a DC the Server service is always kept.
+
+At the end it starts services that should be running and un-disables them: event log, firewall, Defender, cryptographic services, time and Task Scheduler, plus AD, DNS, Kerberos and Netlogon on a DC.
 
 ### Mount-UserHives
 Loads the registry hive (`NTUSER.DAT`) of every user who is not logged in, so the Backdoors step can check their Run keys too. The hives are unloaded afterwards.
@@ -275,6 +313,8 @@ Looks for persistence and asks before removing each item:
 - scheduled tasks outside `\Microsoft\`, plus Microsoft ones whose actions look suspicious (encoded PowerShell, downloads, files in Users/Temp/AppData, netcat, mshta, scripts)
 - Run and RunOnce entries for the machine and every user, including the 32-bit and policy Run keys
 - a changed Winlogon `Userinit` or `Shell`, and `AppInit_DLLs`
+- LSA packages that are not Windows defaults (DLLs that see every password)
+- PowerShell profiles, which run every time PowerShell starts
 - files in the all-users and per-user Startup folders
 - Group Policy startup, shutdown, logon and logoff scripts (their contents are printed)
 - Sticky Keys / Utilman backdoors: `Debugger` values under Image File Execution Options, and accessibility programs (sethc, utilman, osk, Magnify, Narrator, ...) that were replaced by another program. These are restored with `sfc /scanfile`.
@@ -317,7 +357,10 @@ These are not functions, but the steps rely on them:
 
 - `$AllSteps`: the steps in the order `Main` offers them
 - `$AdminGroups` / `$PrivGroups`: admin groups and normally-empty privileged groups, different on a DC
-- `$PolicyValues`: the password and lockout values used by the Policy step
+- `$PolicyValues` / `$AdPolicy` / `$KerberosValues`: the password, lockout and Kerberos values used by the Policy step
+- `$DomainGpo` / `$DcGpo`: IDs of the two default Group Policies
+- `$AclOk` / `$ReplRights`: accounts allowed to control the domain, and the replication rights checked by `Get-RiskyAces`
+- `$NeededSvcs` / `$NeededDcSvcs`: services that should be running
 - `$SensitiveRights` / `$BroadSids`: the rights the Rights step checks, and the accounts that should never hold them
 - `$ShellPat`: web shell code patterns
 - `$BadApps` / `$BadFiles` / `$BadAppx`: unwanted installed programs, portable tool file names, and Store apps

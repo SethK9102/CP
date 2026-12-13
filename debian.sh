@@ -35,6 +35,22 @@ set_kv() {
   log "$f: $k$s$v"
 }
 
+ini_set() {
+  local f=$1 tmp
+  [[ -f $f ]] || return 0
+  tmp=$(mktemp)
+  awk -v s="[$2]" -v k="$3" -v v="$4" '
+    /^[[:space:]]*\[/ {
+      h = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", h); on = (h == s); print
+      if (on && !done) { print k "=" v; done = 1 }
+      next
+    }
+    on { l = $0; sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]*=.*/, "", l); if (l == k) next }
+    { print }
+    END { if (!done) { print ""; print s; print k "=" v } }' "$f" > "$tmp" && cat "$tmp" > "$f" && log "$f [$2] $3=$4"
+  rm -f "$tmp"
+}
+
 UA='Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0'
 README_CACHE=/root/cp-readme.html
 
@@ -529,10 +545,10 @@ step_users() {
   done
 
   local g gid
-  for g in sudo admin wheel adm lxd docker lpadmin sambashare disk shadow; do
+  for g in sudo admin wheel adm lxd docker lpadmin sambashare disk shadow nopasswdlogin; do
     getent group "$g" >/dev/null || continue
     for u in $(getent group "$g" | cut -d: -f4 | tr , ' '); do
-      [[ $g != disk && $g != shadow ]] && in_list "$u" "${ADMINS[@]}" && continue
+      [[ $g != disk && $g != shadow && $g != nopasswdlogin ]] && in_list "$u" "${ADMINS[@]}" && continue
       [[ $g == adm && $(id -u "$u" 2>/dev/null || echo 0) -lt 1000 ]] && continue
       ask "Remove '$u' from group $g?" && gpasswd -d "$u" "$g" && log "removed $u from $g"
     done
@@ -581,10 +597,13 @@ step_users() {
   done
 
   local pw
-  read -rsp "New password for all authorized users except you (blank = skip): " pw; echo
+  read -rsp "New password for all authorized users except you (14+ characters with upper, lower, digit and symbol; blank = skip): " pw; echo
   for u in "${AUTH[@]}"; do
     id "$u" &>/dev/null || continue
-    if [[ -n $pw && $u != "$ME" ]]; then echo "$u:$pw" | chpasswd && log "password set: $u"; fi
+    if [[ -n $pw && $u != "$ME" ]]; then
+      if echo "$u:$pw" | chpasswd; then log "password set: $u"
+      else echo "  The password policy refused that password for $u. Run this step again with a stronger one."; fi
+    fi
     chage -M 90 -m 7 -W 14 -I 30 "$u"
   done
   local -a chg
@@ -625,8 +644,14 @@ step_passwords() {
   useradd -D -f 30 && log "new accounts lock after 30 days inactive"
   apt-get install -y libpam-pwquality
   local f=/etc/security/pwquality.conf
-  set_kv $f minlen 12 ' = '
+  set_kv $f minlen 14 ' = '
   for k in ucredit lcredit dcredit ocredit; do set_kv $f $k -1 ' = '; done
+  set_kv $f minclass 4 ' = '
+  set_kv $f maxrepeat 3 ' = '
+  for k in gecoscheck usercheck dictcheck enforcing; do set_kv $f $k 1 ' = '; done
+  sed -Ei 's/^[#[:space:]]*enforce_for_root[[:space:]]*$/enforce_for_root/' $f
+  grep -qx enforce_for_root $f || echo enforce_for_root >> $f
+  log "$f: enforce_for_root"
 
   printf 'Name: Lock account after failed logins\nDefault: yes\nPriority: 0\nAuth-Type: Primary\nAuth:\n\t[default=die]\tpam_faillock.so authfail\n' \
     > /usr/share/pam-configs/faillock
@@ -645,8 +670,9 @@ step_passwords() {
 
   sed -Ei 's/[[:space:]]nullok(_secure)?//g' /etc/pam.d/common-auth /etc/pam.d/common-password
   sed -Ei '/^password.*pam_unix\.so/{/remember=/!s/$/ remember=5/}' /etc/pam.d/common-password
-  sed -Ei '/^password.*pam_pwquality\.so/{/minlen=/!s/$/ minlen=12 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1/}
-           /^password.*pam_unix\.so/{/minlen=/!s/$/ minlen=12/}' /etc/pam.d/common-password
+  sed -Ei '/^password.*pam_pwquality\.so/{/minlen=/!s/$/ minlen=14 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1/}
+           /^password.*pam_pwquality\.so/{/gecoscheck=/!s/$/ gecoscheck=1/}
+           /^password.*pam_unix\.so/{/minlen=/!s/$/ minlen=14/}' /etc/pam.d/common-password
   log "PAM: nullok removed, remember=5"
   local u
   for u in $(awk -F: '$2=="" {print $1}' /etc/shadow 2>/dev/null); do
@@ -656,34 +682,59 @@ step_passwords() {
   echo "Test now: in a new terminal run 'su - $ME' and log in. Keep this root shell open until that works."
 }
 
+pam_block_root() {
+  local f
+  for f in /etc/pam.d/{gdm-password,gdm-autologin,gdm-fingerprint,gdm-smartcard*,gdm3,gdm,lightdm,lightdm-autologin,sddm,sddm-autologin}; do
+    [[ -f $f ]] || continue
+    grep -qE '^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]]+pam_succeed_if\.so[[:space:]].*user != root' "$f" && continue
+    sed -i '0,/^[[:space:]]*\(-\?auth[[:space:]]\|@include[[:space:]]\+common-auth\)/s//auth\trequired\tpam_succeed_if.so user != root quiet_success\n&/' "$f"
+    grep -q '^auth.*user != root' "$f" && log "$f: root cannot log in"
+  done
+}
+
 step_login() {
-  hdr "Login screen: no guest, no autologin (LightDM on Mint, GDM on Debian GNOME, SDDM on KDE)"
+  hdr "Login screen: no guest, autologin, root login or remote XDMCP (LightDM on Mint, GDM on GNOME, SDDM on KDE)"
   local f
   if [[ -d /etc/lightdm ]]; then
     mkdir -p /etc/lightdm/lightdm.conf.d
-    printf '[Seat:*]\nallow-guest=false\n' > /etc/lightdm/lightdm.conf.d/99-cp.conf
+    printf '%s\n' '[Seat:*]' 'allow-guest=false' 'greeter-hide-users=true' 'greeter-show-manual-login=true' '[XDMCPServer]' 'enabled=false' '[VNCServer]' 'enabled=false' \
+      > /etc/lightdm/lightdm.conf.d/99-cp.conf
     sed -Ei 's/^allow-guest=.*/allow-guest=false/; s/^(autologin-user.*)/#\1/' \
       /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf 2>/dev/null
-    log "lightdm guest off, autologin commented out"
+    for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do
+      grep -qs '^\[XDMCPServer\]' "$f" && ini_set "$f" XDMCPServer enabled false
+      grep -qs '^\[VNCServer\]' "$f" && ini_set "$f" VNCServer enabled false
+    done
+    f=/etc/lightdm/lightdm.conf
+    [[ -f $f ]] || touch "$f"
+    ini_set "$f" 'Seat:*' allow-guest false
+    ini_set "$f" 'Seat:*' greeter-hide-users true
+    ini_set "$f" 'Seat:*' greeter-show-manual-login true
+    log "lightdm: guest, XDMCP and VNC off, autologin commented out, user list hidden (type your username to log in)"
   fi
-  f=/etc/gdm3/daemon.conf
-  if [[ -f $f ]]; then
+  for f in /etc/gdm3/daemon.conf /etc/gdm3/custom.conf; do
+    [[ -f $f && ! -L $f ]] || continue
     grep -nE '^[[:space:]]*(AutomaticLogin|TimedLogin)' "$f"
-    sed -Ei 's/^[[:space:]]*(AutomaticLogin|TimedLogin)/#&/' "$f"
-    grep -q '^\[daemon\]' "$f" || printf '\n[daemon]\n' >> "$f"
-    sed -i '/^\[daemon\]/a AutomaticLoginEnable=false\nTimedLoginEnable=false' "$f"
-    log "gdm3: automatic and timed login off"
-    f=/etc/gdm3/greeter.dconf-defaults
-    if [[ -f $f ]] && ask "GDM: hide the user list on the login screen (CIS)?"; then
-      sed -Ei 's/^#?[[:space:]]*disable-user-list=.*/disable-user-list=true/' "$f"
-      grep -q '^disable-user-list=true' "$f" || sed -i '/^\[org\/gnome\/login-screen\]/a disable-user-list=true' "$f"
-      log "gdm3: user list hidden"
-    fi
+    sed -Ei 's/^[[:space:]]*(AutomaticLogin|TimedLogin)([[:space:]]*=)/#\1\2/' "$f"
+    ini_set "$f" daemon AutomaticLoginEnable false
+    ini_set "$f" daemon TimedLoginEnable false
+    ini_set "$f" security AllowRoot false
+    ini_set "$f" security AllowRemoteRoot false
+    ini_set "$f" security DisallowTCP true
+    ini_set "$f" xdmcp Enable false
+  done
+  f=/etc/gdm3/greeter.dconf-defaults
+  if [[ -f $f ]]; then
+    sed -Ei 's/^#?[[:space:]]*disable-user-list=.*/disable-user-list=true/' "$f"
+    grep -q '^\[org/gnome/login-screen\]' "$f" || printf '\n[org/gnome/login-screen]\n' >> "$f"
+    grep -q '^disable-user-list=true' "$f" || sed -i '/^\[org\/gnome\/login-screen\]/a disable-user-list=true' "$f"
+    log "gdm3: user list hidden (type your username to log in)"
   fi
   for f in /etc/sddm.conf /etc/sddm.conf.d/*.conf; do
     [[ -f $f ]] && grep -qE '^[[:space:]]*User=' "$f" || continue
     sed -Ei 's/^([[:space:]]*User=)/#\1/' "$f" && log "sddm: autologin commented out in $f"
   done
+  pam_block_root
 }
 
 step_firewall() {
@@ -699,11 +750,18 @@ step_kernel() {
   hdr "sysctl + file permissions"
   local f=/etc/sysctl.conf kv
   [[ -f $f ]] || touch "$f"
+  [[ -e /etc/sysctl.d/99-sysctl.conf ]] || { ln -s ../sysctl.conf /etc/sysctl.d/99-sysctl.conf && log "linked /etc/sysctl.conf into sysctl.d (read at boot)"; }
   for kv in net.ipv4.tcp_syncookies=1 net.ipv4.ip_forward=0 \
             net.ipv4.conf.all.accept_redirects=0 net.ipv4.conf.default.accept_redirects=0 \
-            net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.all.accept_source_route=0 \
-            net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.all.log_martians=1 \
-            net.ipv4.icmp_echo_ignore_broadcasts=1 net.ipv6.conf.all.accept_redirects=0 \
+            net.ipv4.conf.all.secure_redirects=0 net.ipv4.conf.default.secure_redirects=0 \
+            net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.default.send_redirects=0 \
+            net.ipv4.conf.all.accept_source_route=0 net.ipv4.conf.default.accept_source_route=0 \
+            net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.default.rp_filter=1 \
+            net.ipv4.conf.all.log_martians=1 net.ipv4.conf.default.log_martians=1 \
+            net.ipv4.icmp_echo_ignore_broadcasts=1 net.ipv4.icmp_ignore_bogus_error_responses=1 \
+            net.ipv6.conf.all.accept_redirects=0 net.ipv6.conf.default.accept_redirects=0 \
+            net.ipv6.conf.all.accept_source_route=0 net.ipv6.conf.default.accept_source_route=0 \
+            kernel.dmesg_restrict=1 kernel.kptr_restrict=2 \
             kernel.randomize_va_space=2 fs.protected_symlinks=1 fs.protected_hardlinks=1 fs.suid_dumpable=0; do
     set_kv $f "${kv%%=*}" "${kv#*=}" =
   done
@@ -759,8 +817,9 @@ BAD_PKGS=(john john-data hydra hydra-gtk nmap zenmap ophcrack ophcrack-cli wires
   x11vnc tightvncserver tigervnc-standalone-server tigervnc-scraping-server xrdp tftpd tftpd-hpa atftpd
   pdfcrack rarcrack sucrack crunch cewl ncrack patator masscan zmap netdiscover nbtscan arp-scan hping3
   dirb gobuster wfuzz wapiti skipfish bettercap macchanger driftnet dnsrecon fierce thc-ipv6
-  bsdgames ninvaders nsnake pacman4console bastet moon-buggy greed nethack-console crawl angband
+  bsdgames hunt ninvaders nsnake pacman4console bastet moon-buggy greed nethack-console crawl angband
   supertuxkart extremetuxracer openttd frozen-bubble neverball pingus 2048-qt endless-sky manaplus
+  reaver pixiewps wifite mdk4 bully cowpatty hcxtools hcxdumptool hashcat-utils hashcat-data manaplus-data
   amule nicotine ktorrent rtorrent qbittorrent-nox transmission-cli transmission-daemon)
 
 apt_installed_by_hand() {
@@ -946,6 +1005,27 @@ harden_mysql() {
   systemctl restart mysql 2>/dev/null || systemctl restart mariadb
 }
 
+harden_postfix() {
+  local net
+  echo "Networks that may send mail through this server now: $(postconf -h mynetworks 2>/dev/null)"
+  echo "0.0.0.0/0 or ::/0 there makes it an open relay. Add a network only if the README asks for it."
+  read -e -i "127.0.0.0/8 [::ffff:127.0.0.0]/104 [::1]/128" -rp "Trusted networks: " net
+  [[ -n $net ]] && postconf -e "mynetworks = $net" && log "postfix: mynetworks = $net"
+  postconf -e 'mynetworks_style = host' 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' \
+    'smtpd_banner = $myhostname ESMTP' 'smtpd_relay_restrictions = permit_mynetworks permit_sasl_authenticated defer_unauth_destination' &&
+    log "postfix: relaying only for trusted networks, VRFY off, HELO required, plain banner"
+  if grep -nE '^[^#]*-o[[:space:]]*(mynetworks|smtpd_(relay|recipient)_restrictions)' /etc/postfix/master.cf; then
+    echo "^ these lines in /etc/postfix/master.cf override the settings above, check them"
+  fi
+  postconf -n | grep -E '^(relay_domains|smtpd_recipient_restrictions|smtpd_client_restrictions)' && echo "^ check these too"
+  if ask "Only accept mail from this machine (inet_interfaces = loopback-only)? No if it must receive mail from others."; then
+    postconf -e 'inet_interfaces = loopback-only' && log "postfix: inet_interfaces = loopback-only"
+  else
+    ufw allow 25/tcp
+  fi
+  if postfix check; then systemctl restart postfix; else echo "postfix check failed, look at /etc/postfix/main.cf."; fi
+}
+
 FF_PREFS=(browser.safebrowsing.malware.enabled=true browser.safebrowsing.phishing.enabled=true
   browser.safebrowsing.downloads.enabled=true browser.safebrowsing.downloads.remote.block_potentially_unwanted=true
   browser.safebrowsing.downloads.remote.block_uncommon=true dom.disable_open_during_load=true
@@ -1086,7 +1166,7 @@ step_services() {
             samba) harden_samba ;;
             mysql-server|mariadb-server) harden_mysql ;;
             bind9) ufw allow 53 ;;
-            postfix) ufw allow 25/tcp ;;
+            postfix) harden_postfix ;;
             dovecot-core) ufw allow 143/tcp; ufw allow 993/tcp ;;
             *) echo "No auto-hardening for $p, check its config by hand." ;;
           esac
@@ -1115,7 +1195,9 @@ step_media() {
   local -a media
   mapfile -t media < <(find /home /root /srv /var/www /opt /tmp -type f \( -iname '*.mp3' -o -iname '*.mp4' \
     -o -iname '*.m4a' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.aac' \
-    -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' -o -iname '*.flv' \) \
+    -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' -o -iname '*.flv' \
+    -o -iname '*.oga' -o -iname '*.ogv' -o -iname '*.opus' -o -iname '*.wma' -o -iname '*.m4v' -o -iname '*.mpg' \
+    -o -iname '*.mpeg' -o -iname '*.webm' -o -iname '*.3gp' -o -iname '*.mid' -o -iname '*.midi' \) \
     ! -path '/opt/CyberPatriot/*' 2>/dev/null)
   [[ ${#media[@]} -eq 0 ]] && { echo "None found."; return; }
   printf '%s\n' "${media[@]}"
@@ -1164,6 +1246,11 @@ step_updates() {
   command -v mintupdate-automation >/dev/null && mintupdate-automation upgrade enable && log "mintupdate automation on"
   [[ -n $ME ]] && id "$ME" &>/dev/null && user_gsettings com.linuxmint.updates refresh-schedule-enabled true
   apt-get -y full-upgrade && log "full-upgrade done"
+  if command -v snap >/dev/null; then snap refresh && log "snaps updated"; fi
+  if command -v flatpak >/dev/null; then flatpak update --system -y --noninteractive && log "flatpaks updated"; fi
+  p=$(ls /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n1)
+  [[ -n $p && ${p#/boot/vmlinuz-} != "$(uname -r)" ]] &&
+    echo "Kernel ${p#/boot/vmlinuz-} is installed but $(uname -r) is running. Reboot once the other steps are done."
   systemctl list-timers --all --no-pager 2>/dev/null | grep -E 'apt-daily|unattended'
   echo "Also check the GUI: Mint Update Manager > Preferences (Auto-refresh + Automation), or GNOME Software > Preferences on Debian."
 }
