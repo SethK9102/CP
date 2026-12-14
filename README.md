@@ -10,7 +10,7 @@ Our team's CyberPatriot hardening scripts.
 
 Answer the Forensics Questions before running a script. Cleaning up can delete what they ask about.
 
-Each script asks `Run step: <name>?` before every step, and asks again before anything it deletes or rewrites (Enter means no). It reads the image's README for the authorized users, admins, groups and critical services, and lets you correct what it found. Every change is logged, so you can undo one if the score drops.
+Each of these scripts asks `Run step: <name>?` before every step, and asks again before anything it deletes or rewrites (Enter means no). It reads the image's README for the authorized users, admins, groups and critical services, and lets you correct what it found. Every change is logged, so you can undo one if the score drops.
 
 ## Linux
 
@@ -60,6 +60,25 @@ If the school filter breaks the download with a certificate error, add `--no-ver
 - If it can't find the README, save it from the browser to the Desktop, or run `README=/path/to/README.html sh cp-freebsd.sh`
 - Run one step again: `sh cp-freebsd.sh backdoors` (no other prompts)
 - What each function does: [freebsd-functions.md](freebsd-functions.md)
+
+## ccs-audit
+
+Separate scripts; the notes above about steps, logs and backups are for the hardening scripts only.
+
+Linux ([ccs-audit.sh](ccs-audit.sh)):
+
+```
+wget https://gjjb.de/ccs-audit.sh
+bash ccs-audit.sh
+```
+
+Windows ([ccs-audit.ps1](ccs-audit.ps1)), in PowerShell:
+
+```
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+iwr https://gjjb.de/ccs-audit.ps1 -OutFile ccs-audit.ps1 -UseBasicParsing
+powershell -ExecutionPolicy Bypass -File .\ccs-audit.ps1
+```
 
 ## Changing a script
 
