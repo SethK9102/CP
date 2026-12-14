@@ -1,7 +1,5 @@
 # CP
 
-Our team's CyberPatriot hardening scripts.
-
 | Script | For |
 | --- | --- |
 | [debian.sh](debian.sh) | Debian 12/13, Ubuntu 22.04+, Linux Mint 21 |
