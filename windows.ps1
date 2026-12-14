@@ -577,7 +577,9 @@ function Step-Policy {
       $to = @($f.AppliesTo | ForEach-Object { ($_ -split ',')[0] -replace '^CN=', '' }) -join ', '
       Write-Host "Fine-grained policy '$($f.Name)' overrides the domain policy for: $to"
       Write-Host "  min length $($f.MinPasswordLength), complexity $($f.ComplexityEnabled), history $($f.PasswordHistoryCount), max age $($f.MaxPasswordAge), lockout $($f.LockoutThreshold), reversible $($f.ReversibleEncryptionEnabled)"
-      if (Ask '  Give it the same values as the domain policy?') {
+      $same = $f.MinPasswordLength -ge 14 -and $f.ComplexityEnabled -and $f.PasswordHistoryCount -ge 24 -and $f.LockoutThreshold -in 1..5 -and -not $f.ReversibleEncryptionEnabled -and
+              $f.MaxPasswordAge.TotalDays -gt 0 -and $f.MaxPasswordAge.TotalDays -le 90
+      if (-not $same -and (Ask '  Give it the same values as the domain policy?')) {
         Try-Do "fine-grained policy $($f.Name) set to the domain values" { Set-ADFineGrainedPasswordPolicy -Identity $f @AdPolicy }
       }
     }
@@ -863,9 +865,14 @@ function Step-Domain {
     if ($dll -and (Ask "The DNS service loads an extra DLL as SYSTEM: $dll. Remove it?")) { Remove-ItemProperty $dp -Name ServerLevelPluginDll; Log "removed DNS ServerLevelPluginDll $dll" }
     $fwd = @((Get-DnsServerForwarder -ErrorAction SilentlyContinue).IPAddress) -join ', '
     Write-Host "  Forwarders (unknown names are looked up there): $(if ($fwd) { $fwd } else { 'none' })"
-    if (Ask 'Restart the DNS service now so these load?') { Try-Do 'restarted DNS' { Restart-Service DNS -Force } }
     Hdr 'DNS zones: zone transfers and dynamic updates'
-    $zones = @(Get-DnsServerZone -ErrorAction SilentlyContinue |
+    $all = @()
+    for ($i = 0; $i -lt 15 -and -not $all.Count; $i++) {
+      $all = @(Get-DnsServerZone -ErrorAction SilentlyContinue)
+      if (-not $all.Count) { Start-Sleep 2 }
+    }
+    if (-not $all.Count) { Warn '  The DNS server did not list its zones. Run this step again in a minute, or check them in dnsmgmt.msc.' }
+    $zones = @($all |
       Where-Object { $_.ZoneType -eq 'Primary' -and -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' })
     foreach ($z in $zones) {
       Write-Host ('--- {0}  transfers: {1}  dynamic updates: {2}  AD-integrated: {3}' -f $z.ZoneName, $z.SecureSecondaries, $z.DynamicUpdate, $z.IsDsIntegrated)
@@ -880,6 +887,7 @@ function Step-Domain {
         }
       }
     }
+    if (Ask 'Restart the DNS service now so the DNS server settings load?') { Try-Do 'restarted DNS' { Restart-Service DNS -Force } }
   }
   Sync-GpoInfs 'Registry Values' $script:RegSet
   Warn 'The LDAP and Netlogon settings may need a reboot.'
@@ -999,6 +1007,11 @@ function Step-Defender {
     }
   }
   Review-GpoReg @('HKLM\SOFTWARE\Policies\Microsoft\Windows Defender', 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection') '^Disable' 1
+  $wd = Get-Service WinDefend -ErrorAction SilentlyContinue
+  if ($wd -and $wd.Status -ne 'Running') {
+    Try-Do 'started WinDefend' { Start-Service WinDefend }
+    for ($i = 0; $i -lt 30 -and -not (Get-MpComputerStatus -ErrorAction SilentlyContinue).AMServiceEnabled; $i++) { Start-Sleep 1 }
+  }
   try { $mp = Get-MpPreference -ErrorAction Stop }
   catch {
     Warn 'Defender is not available. On Server: Install-WindowsFeature Windows-Defender, reboot, run this step again.'
@@ -1025,9 +1038,8 @@ function Step-Defender {
     $h = @{ $k = $set[$k] }
     try { Set-MpPreference @h -ErrorAction Stop; Log "Defender $k = $($set[$k])" } catch { Warn "Defender $k - $($_.Exception.Message)" }
   }
-  if ((Get-Service WinDefend -ErrorAction SilentlyContinue).Status -ne 'Running') { Try-Do 'started WinDefend' { Start-Service WinDefend } }
   Write-Host 'Updating signatures...'
-  Try-Do 'Defender signatures updated' { Update-MpSignature }
+  Try-Do 'Defender signatures updated' { Update-MpSignature -ErrorAction Stop }
   Show (Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureLastUpdated)
   if (Ask 'Start a Defender quick scan in the background?') { Start-MpScan -ScanType QuickScan -AsJob | Out-Null; Log 'Defender quick scan started' }
 }

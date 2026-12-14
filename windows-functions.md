@@ -232,7 +232,7 @@ On a domain controller it sets, without asking again:
 
 It asks before deleting a Netlogon `vulnerablechannelallowlist`, which turns the Zerologon hole back on for the machines it lists. Then it lists users and computers trusted for delegation, except the domain controllers (they are by default), and asks whether to turn delegation off for each, and runs `Review-Directory`.
 
-On a DNS server it sets the SIGRed workaround, cache pollution protection and a hidden version, asks before removing a plug-in DLL, and shows the forwarders. Then it goes through each primary zone and asks before:
+On a DNS server it sets the SIGRed workaround, cache pollution protection and a hidden version, asks before removing a plug-in DLL, and shows the forwarders. It offers the DNS restart these need at the end, after the zones. Then it goes through each primary zone and asks before:
 - turning zone transfers off when any server may request a full copy of the zone
 - changing unauthenticated dynamic updates to Secure (AD-integrated zones) or None
 
@@ -265,7 +265,7 @@ Asks before:
 Then, without asking:
 - turns real-time, behavior, download, script, archive, removable drive and email scanning back on
 - sets cloud protection to Advanced, sample submission on, potentially unwanted app (PUA) blocking on and network protection on
-- starts the Defender service and updates signatures
+- updates signatures (the Defender service is started first, before any setting is changed)
 - prints the status, including tamper protection
 
 It offers a quick scan in the background. If Defender is missing on Server, it says to install it (the Features step offers that).
