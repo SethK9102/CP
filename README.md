@@ -63,22 +63,29 @@ If the school filter breaks the download with a certificate error, add `--no-ver
 
 ## ccs-audit
 
-Separate scripts; the notes above about steps, logs and backups are for the hardening scripts only.
+Shows what the scorer (ccsclient) reads, to check the scoring on a practice image you built.
+
+**Only use it on practice images you built yourself. Never run it on a competition image.**
 
 Linux ([ccs-audit.sh](ccs-audit.sh)):
 
 ```
 wget https://gjjb.de/ccs-audit.sh
-bash ccs-audit.sh
+sudo bash ccs-audit.sh
 ```
 
-Windows ([ccs-audit.ps1](ccs-audit.ps1)), in PowerShell:
+Windows ([ccs-audit.ps1](ccs-audit.ps1)), in PowerShell as administrator:
 
 ```
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
 iwr https://gjjb.de/ccs-audit.ps1 -OutFile ccs-audit.ps1 -UseBasicParsing
 powershell -ExecutionPolicy Bypass -File .\ccs-audit.ps1
 ```
+
+- With no option it runs until 3 scoring rounds in a row show nothing new
+- Add a number, like `5`, to capture exactly that many rounds
+- Add `watch` to print each check that starts or stops passing, and what changed before it
+- If it can't find the scorer, set the paths: `sudo BIN=/path/ccsclient REPORT=/path/report.html bash ccs-audit.sh`, or `-Scorer` and `-Report` on Windows
 
 ## Changing a script
 

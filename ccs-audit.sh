@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Shows what your own practice scorer (ccsclient) reads, to check your image's scoring.
-#   sudo bash ccs-audit.sh            capture until 3 scoring cycles in a row show nothing new
-#   sudo bash ccs-audit.sh 5          capture exactly 5 cycles
-#   sudo bash ccs-audit.sh watch      print every check that starts or stops passing, and what changed in /etc before it
-# Found automatically, or set by hand: sudo BIN=/path/ccsclient REPORT=/path/report.html bash ccs-audit.sh
 set -u
 KEY=ccs-audit OUT=/root/ccs-audit.txt MODE=${1:-auto} BIN=${BIN:-} REPORT=${REPORT:-} MAXWAIT=300 MAXCYCLES=30
 
@@ -153,7 +148,6 @@ analyze() {
 }
 
 scorer_pids() { local p e; for p in /proc/[0-9]*/exe; do e=$(readlink "$p") || continue; [[ ${e% (deleted)} == "$BIN" ]] && { p=${p%/exe}; echo "${p#/proc/}"; }; done; }
-# Linux cannot audit a process that started before auditing was first turned on, only what it starts later.
 unseen() {
   [[ -n $pids ]] && ! ausearch --input-logs -k $KEY --raw 2>/dev/null | FROM=$from PIDS=$pids perl -ne '
     BEGIN { %p = map { $_ => 1 } split " ", $ENV{PIDS} }

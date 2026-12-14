@@ -1,9 +1,4 @@
 #Requires -RunAsAdministrator
-# Shows what your own practice scorer (ccsclient) reads on Windows, to check your image's scoring.
-#   powershell -ExecutionPolicy Bypass -File .\ccs-audit.ps1          capture until 3 rounds in a row show nothing new
-#   powershell -ExecutionPolicy Bypass -File .\ccs-audit.ps1 5        capture exactly 5 rounds
-#   powershell -ExecutionPolicy Bypass -File .\ccs-audit.ps1 watch    print every check that starts or stops passing, and what changed before it
-# The scorer and its report are found automatically, or set them with -Scorer and -Report.
 param([string]$Mode = 'auto', [string]$Scorer, [string]$Report, [int]$MaxWait = 300, [int]$MaxRounds = 15)
 
 $ErrorActionPreference = 'Stop'
