@@ -65,8 +65,6 @@ If the school filter breaks the download with a certificate error, add `--no-ver
 
 Shows what the scorer (ccsclient) reads, to check the scoring on a practice image you built.
 
-**Only use it on practice images you built yourself. Never run it on a competition image.**
-
 Linux ([ccs-audit.sh](ccs-audit.sh)):
 
 ```
